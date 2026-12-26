@@ -1533,6 +1533,10 @@ fn reemit_peers_for_mode(peers: &mut HashMap<String, PeerRecord>, concurrent: bo
 pub fn run_with_args(args: &[String]) -> Result<()> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _opts = nekodrop_plugin_sdk::PluginLaunchOptions::parse(args);
+    crate::trace::stage(
+        "worker.start",
+        json!({"version": env!("CARGO_PKG_VERSION"), "trace_enabled": crate::trace::enabled()}),
+    );
 
     let (tx, rx) = mpsc::sync_channel(512);
     let input = tx.clone();
