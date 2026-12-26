@@ -488,9 +488,18 @@ impl SenderServer {
             {
                 match listener.accept() {
                     Ok((stream, peer)) => {
-                        if !stream.local_addr().is_ok_and(|addr| allowed_local(addr.ip()))
-                            || peer.ip().is_unspecified()
-                        {
+                        let local_addr = stream.local_addr().ok();
+                        let allowed = local_addr.is_some_and(|addr| allowed_local(addr.ip()))
+                            && !peer.ip().is_unspecified();
+                        crate::trace::stage(
+                            "server.accept",
+                            serde_json::json!({
+                                "peer": peer.to_string(),
+                                "local": local_addr.map(|addr| addr.to_string()),
+                                "allowed": allowed,
+                            }),
+                        );
+                        if !allowed {
                             continue;
                         }
                         shared_loop.contacted.store(true, Ordering::Release);
@@ -613,6 +622,7 @@ fn serve_tls_connection(
     stop: Arc<AtomicBool>,
 ) {
     let Ok(peer) = stream.peer_addr() else { return };
+    crate::trace::stage("server.tls.begin", serde_json::json!({"peer": peer.to_string()}));
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
