@@ -79,18 +79,37 @@ impl WifiDirectAp {
         retry_window: Duration,
     ) -> Result<Self, String> {
         let deadline = Instant::now() + retry_window;
+        let mut attempt = 0u32;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
+            attempt = attempt.saturating_add(1);
+            crate::trace::stage(
+                "wfd.start.attempt",
+                serde_json::json!({
+                    "attempt": attempt,
+                    "ssid_len": ssid.len(),
+                    "psk_len": psk.len(),
+                    "retry_window_ms": retry_window.as_millis() as u64,
+                }),
+            );
             match Self::start(ssid, psk) {
                 Ok(ap) => return Ok(ap),
                 Err(err) => {
+                    crate::trace::stage(
+                        "wfd.start.error",
+                        serde_json::json!({"attempt": attempt, "error": err}),
+                    );
                     if cancel.load(Ordering::Relaxed) {
                         return Err("cancelled".into());
                     }
                     if err.starts_with("Wi-Fi Direct aborted") && Instant::now() < deadline {
                         eprintln!("mtav1: wfd start retrying after transient abort: {err}");
+                        crate::trace::stage(
+                            "wfd.start.retry",
+                            serde_json::json!({"attempt": attempt, "delay_ms": 600}),
+                        );
                         for _ in 0..6 {
                             if cancel.load(Ordering::Relaxed) {
                                 return Err("cancelled".into());
@@ -127,6 +146,13 @@ impl WifiDirectAp {
                         if let Ok(status) = args.Status() {
                             let err = args.Error().ok();
                             eprintln!("mtav1: wfd publisher status={status:?} err={err:?}");
+                            crate::trace::stage(
+                                "wfd.publisher.status",
+                                serde_json::json!({
+                                    "status": format!("{status:?}"),
+                                    "error": format!("{err:?}"),
+                                }),
+                            );
                             let (lock, cv) = &*signal_cb;
                             if let Ok(mut g) = lock.lock() {
                                 g.0 = true;
@@ -255,6 +281,7 @@ fn create_connection_listener(
         if let Some(args) = <Option<WiFiDirectConnectionRequestedEventArgs>>::as_ref(args) {
                 if !joined.swap(true, Ordering::AcqRel) {
                     eprintln!("mtav1: phone joined the Wi-Fi Direct group");
+                    crate::trace::stage("wfd.phone_joined", serde_json::json!({}));
                 }
                 if let Ok(req) = args.GetConnectionRequest() {
                     if let Ok(dev_info) = req.DeviceInformation() {

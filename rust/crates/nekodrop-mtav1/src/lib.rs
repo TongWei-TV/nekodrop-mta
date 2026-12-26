@@ -17,6 +17,7 @@ mod device_id;
 mod offer_resend;
 pub mod protocol;
 pub mod selftest;
+mod trace;
 pub mod transfer;
 #[cfg(windows)]
 mod wfd;

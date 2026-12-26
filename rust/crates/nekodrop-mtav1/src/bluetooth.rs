@@ -492,6 +492,7 @@ fn run_receive_job(ctx: ReceiveContext, ask_rx: mpsc::Receiver<bool>) {
 }
 
 fn send_event(id: &str, state: &str, extra: Value) {
+    crate::trace::send_state(id, state, &extra);
     let mut obj = serde_json::Map::new();
     obj.insert("event".into(), json!("send"));
     obj.insert("id".into(), json!(id));
@@ -705,7 +706,20 @@ fn read_device_info_from_char(
     }
     let buf = read_res.Value().map_err(|e| format!("Value(): {e}"))?;
     let raw = read_buffer_bytes(&buf).map_err(|e| format!("read buffer: {e}"))?;
-    serde_json::from_slice(&raw).map_err(|e| format!("parse DeviceInfo: {e}"))
+    match serde_json::from_slice::<DeviceInfo>(&raw) {
+        Ok(info) => {
+            crate::trace::gatt_read(
+                "CHAR_STATUS",
+                &raw,
+                serde_json::to_value(&info).unwrap_or(Value::Null),
+            );
+            Ok(info)
+        }
+        Err(e) => {
+            crate::trace::gatt_read("CHAR_STATUS", &raw, Value::Null);
+            Err(format!("parse DeviceInfo: {e}"))
+        }
+    }
 }
 
 /// A single live group per transfer. Never send placeholder credentials or
@@ -739,19 +753,42 @@ fn build_p2p_payload(
         Some((_, cipher)) => cipher.encrypt(s),
         None => s.to_owned(),
     };
-    let p2p_info = P2pInfo {
+    let public_key = negotiated.as_ref().map(|(sec, _)| sec.encoded_public_key());
+    let plain = P2pInfo {
         id: Some(sender_id()),
+        ssid: group.ssid.clone(),
+        psk: group.psk.clone(),
+        mac: group.mac.clone(),
+        port: group.port,
+        frequency: None,
+        freq: group.freq,
+        key: public_key.clone(),
+        cat_share: peer_info.cat_share.map(|_| CATSHARE_COMPAT_VERSION),
+    };
+    let p2p_info = P2pInfo {
+        id: plain.id.clone(),
         ssid: encode(&group.ssid),
         psk: encode(&group.psk),
         mac: encode(&group.mac),
         port: group.port,
         frequency: None,
         freq: group.freq,
-        key: negotiated.as_ref().map(|(sec, _)| sec.encoded_public_key()),
-        cat_share: peer_info.cat_share.map(|_| CATSHARE_COMPAT_VERSION),
+        key: public_key,
+        cat_share: plain.cat_share,
     };
     let p2p_bytes =
         serde_json::to_vec(&p2p_info).map_err(|e| format!("serialize P2pInfo: {e}"))?;
+    let encrypted_fields: &[&str] = if negotiated.is_some() {
+        &["ssid", "psk", "mac"]
+    } else {
+        &[]
+    };
+    crate::trace::p2p_payload(
+        &serde_json::to_value(&plain).unwrap_or(Value::Null),
+        &serde_json::to_value(&p2p_info).unwrap_or(Value::Null),
+        &p2p_bytes,
+        encrypted_fields,
+    );
     Ok((p2p_bytes, negotiated.is_some()))
 }
 
@@ -759,6 +796,7 @@ fn write_p2p_to_char(
     p2p_char: &GattCharacteristic,
     p2p_bytes: &[u8],
 ) -> std::result::Result<(), String> {
+    crate::trace::gatt_write("CHAR_P2P", p2p_bytes);
     let writer = DataWriter::new().map_err(|e| format!("DataWriter: {e}"))?;
     writer
         .WriteBytes(p2p_bytes)
@@ -775,8 +813,10 @@ fn write_p2p_to_char(
         .Status()
         .map_err(|e| format!("GattWriteResult::Status: {e}"))?;
     if write_status != GattCommunicationStatus::Success {
+        crate::trace::gatt_write_result("CHAR_P2P", &format!("rejected: {write_status:?}"));
         return Err(format!("CHAR_P2P write rejected: {write_status:?}"));
     }
+    crate::trace::gatt_write_result("CHAR_P2P", "success");
     Ok(())
 }
 
@@ -796,6 +836,10 @@ impl OpenGattHandles {
         ble_address: u64,
         addr_type: Option<BluetoothAddressType>,
     ) -> std::result::Result<Self, String> {
+        crate::trace::stage(
+            "gatt.open.begin",
+            json!({"ble_address": format!("{ble_address:012X}"), "addr_type": format!("{addr_type:?}")}),
+        );
         let mut first_attempt = 1;
         let (device, session, service) = loop {
             let device = open_ble_device(ble_address, addr_type)?;
@@ -858,6 +902,15 @@ impl OpenGattHandles {
             "mtav1: gatt DeviceInfo state={} has_key={} cat_share={:?} pdu={pdu:?}",
             peer_info.state, peer_info.key.is_some(), peer_info.cat_share
         );
+        crate::trace::stage(
+            "gatt.session_ready",
+            json!({
+                "ble_address": format!("{ble_address:012X}"),
+                "addr_type": format!("{addr_type:?}"),
+                "pdu": pdu,
+                "device_info": serde_json::to_value(&peer_info).unwrap_or(Value::Null),
+            }),
+        );
 
         Ok(Self {
             ble_address,
@@ -888,7 +941,25 @@ impl OpenGattHandles {
             "mtav1: gatt writing CHAR_P2P ssid_len={} psk_len={} freq={:?} bytes={} encrypted={encrypted} pdu={pdu:?}",
             group.ssid.len(), group.psk.len(), group.freq, p2p_bytes.len()
         );
-        write_p2p_to_char(&self.p2p_char, &p2p_bytes)
+        crate::trace::stage(
+            "gatt.offer.begin",
+            json!({
+                "ciphertext_bytes": p2p_bytes.len(),
+                "encrypted": encrypted,
+                "pdu": pdu,
+                "plain_ssid": group.ssid,
+                "plain_psk": group.psk,
+                "plain_mac": group.mac,
+                "port": group.port,
+                "freq": group.freq,
+            }),
+        );
+        let result = write_p2p_to_char(&self.p2p_char, &p2p_bytes);
+        crate::trace::stage(
+            "gatt.offer.end",
+            json!({"ok": result.is_ok(), "error": result.as_ref().err()}),
+        );
+        result
     }
 
     /// False: the phone is acting on the first offer, so it is left alone.
@@ -1027,11 +1098,23 @@ impl MtaGattSession {
                         }
                         GattSessionCmd::OfferAgain { group, attempt, joined } => {
                             match handles.offer_again(&group, &joined) {
-                                Ok(true) => eprintln!(
-                                    "mtav1: phone has not joined; credentials sent again ({attempt})"
-                                ),
+                                Ok(true) => {
+                                    eprintln!(
+                                        "mtav1: phone has not joined; credentials sent again ({attempt})"
+                                    );
+                                    crate::trace::stage(
+                                        "gatt.offer_again.sent",
+                                        json!({"attempt": attempt, "port": group.port}),
+                                    );
+                                }
                                 Ok(false) => {}
-                                Err(e) => eprintln!("mtav1: resend {attempt} skipped: {e}"),
+                                Err(e) => {
+                                    eprintln!("mtav1: resend {attempt} skipped: {e}");
+                                    crate::trace::stage(
+                                        "gatt.offer_again.failed",
+                                        json!({"attempt": attempt, "error": e}),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1104,10 +1187,20 @@ fn run_send_job(
     }
     println!("{}", json!({"event": "busy", "id": id, "on": true}));
     let _busy = SendBusyGuard { id: id.clone() };
+    crate::trace::stage(
+        "job.begin",
+        json!({
+            "transfer_id": id,
+            "ble_address": format!("{ble_address:012X}"),
+            "addr_type": format!("{addr_type:?}"),
+            "device_name": device_name,
+        }),
+    );
 
     if let Err(e) = init_winrt_mta() {
         return SendOutcome::Failed(e);
     }
+    crate::trace::stage("winrt.ready", json!({}));
 
     if cancel.load(Ordering::Relaxed) {
         return SendOutcome::Cancelled;
@@ -1115,15 +1208,31 @@ fn run_send_job(
 
     // Acquire the GATT session before Wi-Fi Direct starts using airtime.
     let pending_gatt = MtaGattSession::spawn_open(ble_address, addr_type);
+    crate::trace::stage("gatt.open.spawned", json!({}));
 
     *stage = "handoff";
+    crate::trace::stage(
+        "handoff.begin",
+        json!({"timeout_ms": 15000, "reason": "wait until Windows owns Wi-Fi"}),
+    );
     let handback_waited = match radio_gate.wait_until_windows_owns_wifi(&cancel, Duration::from_secs(15)) {
-        Ok(w) => w,
+        Ok(w) => {
+            crate::trace::stage("handoff.ready", json!({"handback_waited": w}));
+            w
+        }
         Err(e) if e == "cancelled" => return SendOutcome::Cancelled,
         Err(e) => return SendOutcome::Failed(e),
     };
 
     *stage = "prepare";
+    let requested_items = match &payload {
+        OutgoingPayload::Files(paths) => json!(paths),
+        OutgoingPayload::Urls(urls) => json!(urls),
+    };
+    crate::trace::stage(
+        "prepare.begin",
+        json!({"transfer_id": id, "items": requested_items}),
+    );
     let prepared = match match payload {
         OutgoingPayload::Files(paths) => prepare_zip(&paths, &cancel),
         OutgoingPayload::Urls(urls) => prepare_urls_zip(&urls, &cancel),
@@ -1133,22 +1242,40 @@ fn run_send_job(
         Err(e) => return SendOutcome::Failed(e),
     };
     let total_size = prepared.zip_len.max(1);
+    crate::trace::stage(
+        "prepare.done",
+        json!({
+            "zip_len": prepared.zip_len,
+            "total_size": prepared.total_size,
+            "specs": prepared.specs.iter().map(|s| json!({
+                "name": s.name,
+                "size": s.size,
+                "mime_type": s.mime_type,
+            })).collect::<Vec<_>>(),
+        }),
+    );
 
     if cancel.load(Ordering::Relaxed) {
         return SendOutcome::Cancelled;
     }
     if handback_waited {
-        let _ = wait_for_wifi_adapter_present(&cancel, Duration::from_secs(8));
+        let present = wait_for_wifi_adapter_present(&cancel, Duration::from_secs(8));
+        crate::trace::stage("wifi.adapter.present.wait", json!({"present": present}));
         if cancel.load(Ordering::Relaxed) {
             return SendOutcome::Cancelled;
         }
         thread::sleep(Duration::from_millis(500));
     }
     wait_for_wfd_adapters_down(Duration::from_secs(2));
+    crate::trace::stage("wfd.adapters_down.checked", json!({}));
 
     *stage = "gatt";
+    crate::trace::stage("gatt.connect.wait.begin", json!({}));
     let gatt_session = match pending_gatt.wait(&cancel) {
-        Ok(s) => s,
+        Ok(s) => {
+            crate::trace::stage("gatt.connect.ready", json!({}));
+            s
+        }
         Err(e) if e == "cancelled" => return SendOutcome::Cancelled,
         Err(e) => return SendOutcome::Failed(e),
     };
@@ -1161,10 +1288,23 @@ fn run_send_job(
             return SendOutcome::Cancelled;
         }
         match gatt_session.read_device_info() {
-            Ok(info) if info.state == 0 => break,
-            Ok(_) if Instant::now() >= deadline => return SendOutcome::Failed("MTA receiver busy".into()),
+            Ok(info) if info.state == 0 => {
+                crate::trace::stage(
+                    "gatt.peer_ready",
+                    json!({"state": info.state, "has_key": info.key.is_some(), "cat_share": info.cat_share}),
+                );
+                break;
+            }
+            Ok(info) if Instant::now() >= deadline => {
+                crate::trace::stage("gatt.peer_busy.timeout", json!({"state": info.state}));
+                return SendOutcome::Failed("MTA receiver busy".into());
+            }
             Err(e) => return SendOutcome::Failed(e),
-            _ => {
+            Ok(info) => {
+                crate::trace::stage(
+                    "gatt.peer_busy",
+                    json!({"state": info.state, "retry_in_ms": 250}),
+                );
                 if sleep_cancellable(Duration::from_millis(250), &cancel).is_err() {
                     return SendOutcome::Cancelled;
                 }
@@ -1181,8 +1321,22 @@ fn run_send_job(
     } else {
         Duration::from_secs(3)
     };
+    crate::trace::stage(
+        "wfd.start.begin",
+        json!({
+            "requested_ssid": req_ssid,
+            "requested_psk": req_psk,
+            "retry_window_ms": retry_window.as_millis() as u64,
+        }),
+    );
     let mut ap = match WifiDirectAp::start_with_retry(&req_ssid, &req_psk, &cancel, retry_window) {
-        Ok(ap) => ap,
+        Ok(ap) => {
+            crate::trace::stage(
+                "wfd.ap_started",
+                json!({"ssid": ap.ssid, "psk": ap.psk}),
+            );
+            ap
+        }
         Err(e) if e == "cancelled" => return SendOutcome::Cancelled,
         Err(e) => return SendOutcome::Failed(e),
     };
@@ -1198,9 +1352,27 @@ fn run_send_job(
     let Some(go_index) = adapter.if_index else {
         return SendOutcome::Failed("Wi-Fi Direct interface unavailable".into());
     };
+    crate::trace::stage(
+        "wfd.adapter_ready",
+        json!({
+            "if_index": go_index,
+            "p2p_mac": local_mac.clone(),
+            "ipv4_addrs": adapter.ipv4_addrs.clone(),
+            "is_up": adapter.is_up,
+        }),
+    );
     ap.remember_interface(go_index, &local_mac);
     let group_mac = local_mac.clone();
     *stage = "server";
+    crate::trace::stage(
+        "server.start.begin",
+        json!({
+            "if_index": go_index,
+            "p2p_mac": local_mac.clone(),
+            "ipv4_addrs": adapter.ipv4_addrs.clone(),
+            "total_size": total_size,
+        }),
+    );
     let server = match SenderServer::start(
         device_name,
         sender_id(),
@@ -1225,6 +1397,16 @@ fn run_send_job(
     };
     let freq = crate::wifi_sta::group_frequency_mhz(go_index);
     eprintln!("mtav1: wfd group ready iface={go_index} freq={freq:?} port={}", server.port);
+    crate::trace::stage(
+        "server.ready",
+        json!({
+            "if_index": go_index,
+            "frequency_mhz": freq,
+            "port": server.port,
+            "task_id": server.task_id,
+            "total_size": total_size,
+        }),
+    );
 
     if cancel.load(Ordering::Relaxed) {
         return SendOutcome::Cancelled;
@@ -1238,16 +1420,32 @@ fn run_send_job(
         port: server.port,
         freq,
     };
+    crate::trace::stage(
+        "wfd.group.ready",
+        json!({
+            "ssid": offer.ssid,
+            "psk": offer.psk,
+            "mac": offer.mac,
+            "port": offer.port,
+            "frequency_mhz": offer.freq,
+        }),
+    );
     if let Err(e) = gatt_session.write_p2p_credentials(offer.clone()) {
+        crate::trace::stage("gatt.offer.failed", json!({"error": e}));
         return SendOutcome::Failed(e);
     }
+    crate::trace::stage("gatt.offer.sent_to_gatt_worker", json!({}));
 
     *stage = "transfer";
+    crate::trace::stage(
+        "deliver.begin",
+        json!({"idle_timeout_ms": 120000, "resend_interval_ms": 8000}),
+    );
     send_event(&id, "asking", json!({"total": total_size}));
     // A phone may only remember our id on first contact. Offer the same group
     // again until it joins, then let go of Bluetooth.
     let joined = Arc::new(AtomicBool::new(false));
-    deliver(
+    let outcome = deliver(
         &server,
         &cancel,
         Duration::from_secs(120),
@@ -1256,7 +1454,12 @@ fn run_send_job(
         || ap.phone_joined(),
         gatt_session,
         |gatt, attempt| gatt.offer_again(offer.clone(), attempt, &joined),
-    )
+    );
+    crate::trace::stage(
+        "send.finished",
+        json!({"transfer_id": id, "outcome": format!("{outcome:?}")}),
+    );
+    outcome
 }
 
 fn emit_peer(
@@ -1620,6 +1823,19 @@ pub fn run_with_args(args: &[String]) -> Result<()> {
                         let addr_type = peer.addr_type;
                         let name_copy = device_name.clone();
                         let gate_ref = Arc::clone(&radio_gate);
+                        crate::trace::stage(
+                            "send.command",
+                            json!({
+                                "transfer_id": id,
+                                "peer_id": peer_id,
+                                "ble_address": format!("{ble_address:012X}"),
+                                "addr_type": format!("{addr_type:?}"),
+                                "payload_kind": match &payload {
+                                    OutgoingPayload::Files(_) => "files",
+                                    OutgoingPayload::Urls(_) => "urls",
+                                },
+                            }),
+                        );
                         send_event(&id, "connecting", json!({}));
                         thread::spawn(move || {
                             let mut stage = "setup";
@@ -1632,6 +1848,14 @@ pub fn run_with_args(args: &[String]) -> Result<()> {
                                 cancel,
                                 gate_ref,
                                 &mut stage,
+                            );
+                            crate::trace::stage(
+                                "job.returned",
+                                json!({
+                                    "transfer_id": id,
+                                    "tx_stage": stage,
+                                    "outcome": format!("{out:?}"),
+                                }),
                             );
                             busy.store(false, Ordering::Release);
                             jobs_ref.lock().unwrap().remove(&id);

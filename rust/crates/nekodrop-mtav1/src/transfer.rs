@@ -626,6 +626,10 @@ fn serve_tls_connection(
     let head = match read_http_head(&mut tls) {
         Ok(v) => v,
         Err(e) => {
+            crate::trace::stage(
+                "http.head.error",
+                serde_json::json!({"peer": peer.to_string(), "error": e.to_string()}),
+            );
             eprintln!("mtav1: server TLS/HTTP head error: {e}");
             return;
         }
@@ -645,11 +649,19 @@ fn serve_tls_connection(
             .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
             .map(|(_, v)| v.as_str());
         let Some(ws_key) = ws_key else {
+            crate::trace::stage(
+                "http.response_head",
+                serde_json::json!({"status": 400, "reason": "missing Sec-WebSocket-Key"}),
+            );
             let _ = tls.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             let _ = tls.flush();
             return;
         };
         if !shared.control.claim(peer.ip()) {
+            crate::trace::stage(
+                "http.response_head",
+                serde_json::json!({"status": 409, "reason": "control peer already claimed"}),
+            );
             let _ = tls.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n");
             return;
         }
@@ -657,11 +669,17 @@ fn serve_tls_connection(
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
         );
+        crate::trace::stage(
+            "http.response_head",
+            serde_json::json!({"status": 101, "raw": resp, "peer": peer.to_string()}),
+        );
         if tls.write_all(resp.as_bytes()).is_err() || tls.flush().is_err() {
+            crate::trace::stage("http.upgrade.write_failed", serde_json::json!({}));
             shared.control.close();
             return;
         }
         let ws = WebSocket::from_raw_socket(tls, Role::Server, None);
+        crate::trace::stage("ws.accept", serde_json::json!({"channel": "wss:/websocket"}));
         run_sender_ws(ws, &shared, &stop);
         shared.control.close();
     } else if head.method == "GET" && path == "/download" {
@@ -671,12 +689,20 @@ fn serve_tls_connection(
             .find(|(k, _)| *k == "taskId")
             .map(|(_, v)| v);
         if !shared.control.allows(peer.ip()) || req_task != Some(shared.task_id.as_str()) {
+            crate::trace::stage(
+                "http.response_head",
+                serde_json::json!({"status": 404, "reason": "download requires claimed peer and matching taskId"}),
+            );
             let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
             let _ = tls.flush();
             return;
         }
         serve_zip_download(&mut tls, &shared, &stop);
     } else {
+        crate::trace::stage(
+            "http.response_head",
+            serde_json::json!({"status": 404, "reason": "unknown method or path"}),
+        );
         let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
         let _ = tls.flush();
     }
@@ -712,6 +738,13 @@ fn read_http_head<S: Read>(stream: &mut S) -> std::io::Result<HttpRequestHead> {
     }
     let text = std::str::from_utf8(&raw[..raw.len() - 4])
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 HTTP head"))?;
+    crate::trace::stage(
+        "http.request_head",
+        serde_json::json!({
+            "transport": "TLS",
+            "raw": String::from_utf8_lossy(&raw),
+        }),
+    );
     let mut lines = text.split("\r\n");
     let req_line = lines
         .next()
@@ -746,6 +779,10 @@ fn run_sender_ws(
 ) {
     shared.touch_activity();
     eprintln!("mtav1: ws connected");
+    crate::trace::stage(
+        "ws.connected",
+        serde_json::json!({"channel": "wss:/websocket", "task_id": shared.task_id}),
+    );
     let _ = ws
         .get_mut()
         .get_mut()
@@ -753,7 +790,13 @@ fn run_sender_ws(
 
     let ver_msg = make_version_negotiation(1, PROTOCOL_VERSION);
     let mut offered = false;
-    if ws.send(Message::Text(ver_msg.serialize().into())).is_err() {
+    let ver_wire = ver_msg.serialize();
+    crate::trace::ws_text("tx", "wss:/websocket", &ver_wire);
+    if ws.send(Message::Text(ver_wire.into())).is_err() {
+        crate::trace::stage(
+            "ws.send.error",
+            serde_json::json!({"name": "versionNegotiation"}),
+        );
         let _ = shared
             .outcome_tx
             .send(SendOutcome::Failed("failed to send versionNegotiation".into()));
@@ -768,14 +811,21 @@ fn run_sender_ws(
         let msg = match ws.read() {
             Ok(Message::Text(text)) => {
                 shared.touch_activity();
+                crate::trace::ws_text("rx", "wss:/websocket", text.as_str());
                 text
             }
             Ok(Message::Ping(p)) => {
                 shared.touch_activity();
+                crate::trace::stage("ws.ping.rx", serde_json::json!({"bytes": p.len()}));
                 let _ = ws.send(Message::Pong(p));
+                crate::trace::stage("ws.pong.tx", serde_json::json!({}));
                 continue;
             }
-            Ok(Message::Close(_)) => {
+            Ok(Message::Close(frame)) => {
+                crate::trace::stage(
+                    "ws.close.rx",
+                    serde_json::json!({"frame": format!("{frame:?}")}),
+                );
                 let outcome = if shared.download_finished.load(Ordering::Acquire) {
                     SendOutcome::Done
                 } else {
@@ -784,7 +834,13 @@ fn run_sender_ws(
                 let _ = shared.outcome_tx.send(outcome);
                 return;
             }
-            Ok(_) => continue,
+            Ok(other) => {
+                crate::trace::stage(
+                    "ws.other.rx",
+                    serde_json::json!({"message": format!("{other:?}")}),
+                );
+                continue;
+            }
             Err(tungstenite::Error::Io(ref e))
                 if matches!(
                     e.kind(),
@@ -794,6 +850,10 @@ fn run_sender_ws(
                 continue;
             }
             Err(e) => {
+                crate::trace::stage(
+                    "ws.read.error",
+                    serde_json::json!({"error": e.to_string()}),
+                );
                 let outcome = if shared.download_finished.load(Ordering::Acquire) {
                     SendOutcome::Done
                 } else {
@@ -805,6 +865,7 @@ fn run_sender_ws(
         };
 
         let Some(parsed) = WsMessage::parse(msg.as_str()) else {
+            crate::trace::stage("ws.parse.error", serde_json::json!({}));
             continue;
         };
         let lower = parsed.name.to_ascii_lowercase();
@@ -822,7 +883,13 @@ fn run_sender_ws(
                         serde_json::json!({"name": item.name, "size": item.size, "mimeType": item.mime_type})
                     }).collect());
                 }
-                if ws.send(Message::Text(req_msg.serialize().into())).is_err() {
+                let req_wire = req_msg.serialize();
+                crate::trace::ws_text("tx", "wss:/websocket", &req_wire);
+                if ws.send(Message::Text(req_wire.into())).is_err() {
+                    crate::trace::stage(
+                        "ws.send.error",
+                        serde_json::json!({"name": "sendRequest"}),
+                    );
                     let _ = shared
                         .outcome_tx
                         .send(SendOutcome::Failed("failed to send sendRequest".into()));
@@ -830,7 +897,9 @@ fn run_sender_ws(
                 }
             }
             "action" if lower == "status" => {
-                let _ = ws.send(Message::Text(parsed.make_ack(None).serialize().into()));
+                let ack_wire = parsed.make_ack(None).serialize();
+                crate::trace::ws_text("tx", "wss:/websocket", &ack_wire);
+                let _ = ws.send(Message::Text(ack_wire.into()));
                 let outcome = match parsed
                     .payload
                     .as_ref()
@@ -851,12 +920,18 @@ fn run_sender_ws(
                     )),
                     None => SendOutcome::Failed("invalid status payload".into()),
                 };
+                crate::trace::stage(
+                    "ws.status.outcome",
+                    serde_json::json!({"outcome": format!("{outcome:?}")}),
+                );
                 eprintln!("mtav1: ws status outcome={outcome:?}");
                 let _ = shared.outcome_tx.send(outcome);
                 return;
             }
             "action" if lower == "wlanbandwidth" => {
-                let _ = ws.send(Message::Text(parsed.make_ack(None).serialize().into()));
+                let ack_wire = parsed.make_ack(None).serialize();
+                crate::trace::ws_text("tx", "wss:/websocket", &ack_wire);
+                let _ = ws.send(Message::Text(ack_wire.into()));
             }
             _ => {}
         }
@@ -915,13 +990,23 @@ fn serve_zip_download(
 ) {
     shared.touch_activity();
     eprintln!("mtav1: download started len={}", shared.zip_len);
+    crate::trace::stage(
+        "download.begin",
+        serde_json::json!({"zip_len": shared.zip_len, "task_id": shared.task_id}),
+    );
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         shared.zip_len
     );
+    crate::trace::stage(
+        "http.response_head",
+        serde_json::json!({"status": 200, "raw": header}),
+    );
     if tls.write_all(header.as_bytes()).is_err() {
+        crate::trace::stage("download.write_error", serde_json::json!({"sent": 0}));
         return;
     }
+    crate::trace::stage("download.headers_sent", serde_json::json!({}));
 
     let mut file = match shared
         .zip_file
@@ -930,9 +1015,13 @@ fn serve_zip_download(
         .and_then(|f| f.try_clone().ok())
     {
         Some(f) => f,
-        None => return,
+        None => {
+            crate::trace::stage("download.file_clone_failed", serde_json::json!({}));
+            return;
+        }
     };
     if file.seek(SeekFrom::Start(0)).is_err() {
+        crate::trace::stage("download.seek_failed", serde_json::json!({}));
         return;
     }
 
@@ -940,28 +1029,60 @@ fn serve_zip_download(
     let mut sent = 0u64;
     let total = shared.zip_len.max(1);
     let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut first_chunk_logged = false;
 
     loop {
         if stop.load(Ordering::Relaxed) || shared.cancel.load(Ordering::Relaxed) {
+            crate::trace::stage(
+                "download.cancelled",
+                serde_json::json!({"sent": sent, "total": total}),
+            );
             return;
         }
         let Ok(n) = file.read(&mut buf) else {
+            crate::trace::stage(
+                "download.read_error",
+                serde_json::json!({"sent": sent, "total": total}),
+            );
             return;
         };
         if n == 0 {
             break;
         }
         if tls.write_all(&buf[..n]).is_err() {
+            crate::trace::stage(
+                "download.write_error",
+                serde_json::json!({"sent": sent, "total": total}),
+            );
             return;
         }
         shared.touch_activity();
         sent = sent.saturating_add(n as u64);
+        if !first_chunk_logged {
+            let preview_len = n.min(64);
+            crate::trace::stage(
+                "download.first_chunk",
+                serde_json::json!({
+                    "bytes": n,
+                    "first_bytes_hex": hex::encode(&buf[..preview_len]),
+                }),
+            );
+            first_chunk_logged = true;
+        }
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
             (shared.progress)(sent.min(total), total);
             last_emit = Instant::now();
+            crate::trace::stage(
+                "download.progress",
+                serde_json::json!({"sent": sent, "total": total}),
+            );
         }
     }
     if tls.flush().is_err() {
+        crate::trace::stage(
+            "download.flush_error",
+            serde_json::json!({"sent": sent, "total": total}),
+        );
         return;
     }
     shared.download_finished.store(true, Ordering::Release);
@@ -969,6 +1090,10 @@ fn serve_zip_download(
     tls.conn.send_close_notify();
     let _ = tls.flush();
     eprintln!("mtav1: download finished sent={sent}");
+    crate::trace::stage(
+        "download.finished",
+        serde_json::json!({"sent": sent, "total": total}),
+    );
     (shared.progress)(total, total);
 }
 

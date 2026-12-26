@@ -67,8 +67,24 @@ pub fn deliver<L>(
     offer_again: impl Fn(&L, u8),
 ) -> SendOutcome {
     let mut link = Some(link);
+    let mut saw_phone_joined = false;
+    let mut saw_server_contacted = false;
+    let mut saw_resend_release = false;
     let outcome = server.wait_outcome_with(cancel, idle_timeout, || {
-        if phone_joined() || server.contacted() {
+        let physical_join = phone_joined();
+        let contacted = server.contacted();
+        if physical_join != saw_phone_joined || contacted != saw_server_contacted {
+            crate::trace::stage(
+                "deliver.signal",
+                serde_json::json!({
+                    "phone_joined": physical_join,
+                    "server_contacted": contacted,
+                }),
+            );
+            saw_phone_joined = physical_join;
+            saw_server_contacted = contacted;
+        }
+        if physical_join || contacted {
             joined.store(true, Ordering::Release);
         }
         match resend.next(Instant::now(), joined.load(Ordering::Acquire)) {
@@ -78,7 +94,19 @@ pub fn deliver<L>(
                     offer_again(link, attempt);
                 }
             }
-            Step::Release => drop(link.take()),
+            Step::Release => {
+                if !saw_resend_release {
+                    crate::trace::stage(
+                        "deliver.release",
+                        serde_json::json!({
+                            "phone_joined": physical_join,
+                            "server_contacted": contacted,
+                        }),
+                    );
+                    saw_resend_release = true;
+                }
+                drop(link.take());
+            }
         }
     });
     // Nothing may be written once the group is gone.
